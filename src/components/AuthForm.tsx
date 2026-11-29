@@ -4,12 +4,32 @@ import { supabase } from "../lib/supabase"
 
 const COOLDOWN_SECONDS = 60
 
+function getErrorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code
+    if (typeof code === "string") return code
+  }
+  return ""
+}
+
 function isRateLimitError(err: unknown): boolean {
   if (err && typeof err === "object" && "status" in err) {
     if ((err as { status?: unknown }).status === 429) return true
   }
   const message = err instanceof Error ? err.message.toLowerCase() : ""
   return message.includes("rate limit") || message.includes("too many requests")
+}
+
+function isEmailRateLimitError(err: unknown): boolean {
+  if (getErrorCode(err) === "over_email_send_rate_limit") return true
+  const message = err instanceof Error ? err.message.toLowerCase() : ""
+  return message.includes("email rate limit")
+}
+
+function isAlreadyRegisteredError(err: unknown): boolean {
+  if (getErrorCode(err) === "user_already_exists") return true
+  const message = err instanceof Error ? err.message.toLowerCase() : ""
+  return message.includes("already registered")
 }
 
 export default function AuthForm({
@@ -67,14 +87,31 @@ export default function AuthForm({
           email: email.trim(),
           password,
         })
-        if (error) throw error
+        if (error) {
+          if (isAlreadyRegisteredError(error)) {
+            setMode("signin")
+            setError("This email is already registered. Sign in instead.")
+            return
+          }
+          throw error
+        }
+        if (data.user && data.user.identities?.length === 0) {
+          setMode("signin")
+          setError("This email is already registered. Sign in instead.")
+          return
+        }
         if (!data.session) {
+          setMode("signin")
           setNotice("Check your inbox to confirm your email, then sign in.")
-          switchMode("signin")
         }
       }
     } catch (err) {
-      if (isRateLimitError(err)) {
+      if (isEmailRateLimitError(err)) {
+        setCooldown(COOLDOWN_SECONDS)
+        setError(
+          "Too many confirmation emails were sent. Wait about an hour, or sign in if your account already exists.",
+        )
+      } else if (isRateLimitError(err)) {
         setCooldown(COOLDOWN_SECONDS)
         setError("Too many attempts. Please wait a moment before trying again.")
       } else {
