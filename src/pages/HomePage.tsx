@@ -10,9 +10,12 @@ import {
   Dumbbell,
   Flame,
   Gauge,
+  Loader2,
   Moon,
   Package,
+  Play,
   Plus,
+  RotateCcw,
   Salad,
   ShoppingBasket,
   Sun,
@@ -21,12 +24,30 @@ import {
   Users,
 } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
-import { getHomeData, updateActivity, type HomeData } from "../lib/db"
+import {
+  getExercises,
+  getHomeData,
+  getWorkoutWeek,
+  replaceSessionItem,
+  updateActivity,
+  type HomeData,
+} from "../lib/db"
 import { buildDemoHome } from "../lib/demo"
-import { toISODate } from "../lib/dates"
+import { parseISODate, startOfWeek, toISODate } from "../lib/dates"
 import { entriesForDate, totalsForDate } from "../lib/mealLog"
 import { useMealLog } from "../context/MealLogContext"
-import { ACTIVITY_ICONS, activityDisplayLabel } from "../lib/activityMeta"
+import {
+  ACTIVITY_ICONS,
+  FEEL_META,
+  activityDisplayLabel,
+} from "../lib/activityMeta"
+import { formatWeightKg, pickSwapExercise } from "../lib/workoutPlan"
+import {
+  WORKOUT_FOCUS_ICONS,
+  WORKOUT_FOCUS_LABELS,
+  WORKOUT_FOCUS_TONES,
+  summarizeEquipment,
+} from "../lib/workoutMeta"
 import {
   fmtRange,
   fmtSignedRange,
@@ -34,7 +55,13 @@ import {
   sumCompletedBurn,
 } from "../lib/calorieEstimate"
 import { GOAL_LABELS } from "../lib/nutrition"
-import type { Activity, LoggedFoodItem, MealType } from "../lib/types"
+import type {
+  Activity,
+  LoggedFoodItem,
+  MealType,
+  WorkoutDayView,
+  WorkoutItemView,
+} from "../lib/types"
 import { PageContainer, PageHeader } from "../components/PageHeader"
 import MealLoggerModal from "../components/MealLoggerModal"
 import { useToast } from "../components/Toast"
@@ -66,6 +93,262 @@ const MEAL_ACCENT: Record<MealType, string> = {
   Snack: "bg-[#f6ecdb] text-warning",
 }
 
+interface TodayMovementCardProps {
+  workout: WorkoutDayView | null
+  today: string
+  swapBusyId: string | null
+  onSwap: (item: WorkoutItemView) => void
+}
+
+function TodayMovementCard({
+  workout,
+  today,
+  swapBusyId,
+  onSwap,
+}: TodayMovementCardProps) {
+  const navigate = useNavigate()
+
+  if (!workout) {
+    return (
+      <Card className="order-4 lg:col-span-3">
+        <CardHead
+          title="Today's movement"
+          icon={<Dumbbell size={16} className="text-primary" />}
+          action={
+            <Link
+              to="/plan?tab=workouts"
+              className="text-sm font-medium text-primary hover:underline"
+            >
+              Open plan
+            </Link>
+          }
+        />
+        <EmptyState
+          compact
+          icon={<Dumbbell size={20} />}
+          title="No workout planned today"
+          description="Set up your weekly split in your plan and today's session will show up here."
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => navigate("/plan?tab=workouts")}
+            >
+              Set up workouts
+            </Button>
+          }
+        />
+      </Card>
+    )
+  }
+
+  const focus = workout.focus_key
+  const FocusIcon = WORKOUT_FOCUS_ICONS[focus]
+  const status = workout.session?.status ?? null
+  const durationMin = workout.session?.duration_min ?? 30
+  const items = [...workout.items].sort((a, b) => a.position - b.position)
+  const equipment = summarizeEquipment(
+    items.flatMap((item) => (item.exercise ? [item.exercise] : [])),
+  )
+
+  return (
+    <Card className="order-4 lg:col-span-3">
+      <CardHead
+        title="Today's movement"
+        icon={<Dumbbell size={16} className="text-primary" />}
+        action={
+          <Link
+            to="/plan?tab=workouts"
+            className="text-sm font-medium text-primary hover:underline"
+          >
+            Open plan
+          </Link>
+        }
+      />
+
+      {status === "completed" && workout.session ? (
+        <div className="flex flex-wrap items-start gap-3">
+          <span
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${WORKOUT_FOCUS_TONES[focus]}`}
+          >
+            <FocusIcon size={18} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p className="text-sm font-semibold text-foreground">
+                {WORKOUT_FOCUS_LABELS[focus]} · {workout.session.duration_min}{" "}
+                min
+              </p>
+              <Badge tone="sage">
+                <Check size={11} />
+                Done
+              </Badge>
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {items.length} move{items.length === 1 ? "" : "s"} completed
+              {workout.session.feel
+                ? ` · felt ${FEEL_META[workout.session.feel].emoji} ${FEEL_META[workout.session.feel].label}`
+                : ""}
+            </p>
+            {workout.session.notes && (
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                “{workout.session.notes}”
+              </p>
+            )}
+          </div>
+        </div>
+      ) : status === "skipped" ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${WORKOUT_FOCUS_TONES[focus]}`}
+            >
+              <FocusIcon size={18} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-foreground">
+                {WORKOUT_FOCUS_LABELS[focus]}
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Skipped today — no sweat, pick it back up next week.
+              </p>
+            </div>
+          </div>
+          <Badge tone="neutral">Skipped</Badge>
+        </div>
+      ) : workout.is_rest_day ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${WORKOUT_FOCUS_TONES.rest}`}
+            >
+              <FocusIcon size={18} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-foreground">
+                Rest &amp; Recover
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                No workout today — recovery is part of the plan.
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              navigate(
+                `/activity?tab=quick&category=cardio&name=Walk&duration=15&date=${today}`,
+              )
+            }
+          >
+            <Plus size={14} />
+            Log light walk
+          </Button>
+        </div>
+      ) : items.length > 0 ? (
+        <>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${WORKOUT_FOCUS_TONES[focus]}`}
+              >
+                <FocusIcon size={18} />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-foreground">
+                  {WORKOUT_FOCUS_LABELS[focus]} · {durationMin} min
+                </p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {items.length} move{items.length === 1 ? "" : "s"} picked
+                  {equipment ? ` · ${equipment}` : ""}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={() => navigate("/activity?tab=plan")}>
+                <Play size={14} />
+                Start session
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => navigate("/plan?tab=workouts")}
+              >
+                Open plan
+              </Button>
+            </div>
+          </div>
+
+          <ul className="mt-4 grid gap-2 sm:grid-cols-2">
+            {items.map((item, index) => {
+              const name = item.exercise?.name ?? "Move no longer in menu"
+              const weight =
+                item.weight_kg != null && item.weight_kg > 0
+                  ? ` @ ${formatWeightKg(item.weight_kg)} kg`
+                  : ""
+              return (
+                <li
+                  key={item.id}
+                  className="flex items-center gap-2.5 rounded-xl border border-border bg-background px-3 py-2"
+                >
+                  <span className="tabular flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-muted text-[11px] font-semibold text-muted-foreground">
+                    {index + 1}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-medium text-foreground">
+                      {name}
+                    </p>
+                    <p className="truncate text-[11px] text-muted-foreground">
+                      {item.sets} × {item.reps}
+                      {weight}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSwap(item)}
+                    disabled={swapBusyId !== null}
+                    aria-label={`Swap ${name} for another move`}
+                    title="Swap for another matching move"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                  >
+                    {swapBusyId === item.id ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <RotateCcw size={13} />
+                    )}
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span
+              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${WORKOUT_FOCUS_TONES[focus]}`}
+            >
+              <FocusIcon size={18} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-foreground">
+                {WORKOUT_FOCUS_LABELS[focus]}
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                No moves picked for today yet — choose a few from your menu.
+              </p>
+            </div>
+          </div>
+          <Button size="sm" onClick={() => navigate("/plan?tab=workouts")}>
+            Pick moves
+          </Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
 export default function HomePage() {
   const { session } = useAuth()
   const userId = session?.user?.id ?? null
@@ -82,6 +365,7 @@ export default function HomePage() {
   const [loggerType, setLoggerType] = useState<MealType | null>(null)
   const [loggerExisting, setLoggerExisting] = useState<LoggedFoodItem[]>([])
   const [loggerComposing, setLoggerComposing] = useState(false)
+  const [swapBusyId, setSwapBusyId] = useState<string | null>(null)
 
   const load = useCallback(
     async (showSpinner: boolean) => {
@@ -252,6 +536,50 @@ export default function HomePage() {
     } catch (err) {
       console.error("updateActivity:", err)
       toast("Could not update activity", "error")
+    }
+  }
+
+  async function handleSwapTodayItem(item: WorkoutItemView) {
+    if (!userId) {
+      toast("Sign in to edit your plan", "info")
+      return
+    }
+    const todayWorkout = home?.todayWorkout
+    if (!todayWorkout || swapBusyId) return
+    setSwapBusyId(item.id)
+    try {
+      const [menu, week] = await Promise.all([
+        getExercises(),
+        getWorkoutWeek(startOfWeek(parseISODate(today))),
+      ])
+      const day = week.days.find((entry) => entry.date === today)
+      const replacement = pickSwapExercise({
+        menu,
+        current: item.exercise,
+        focusKey: todayWorkout.focus_key,
+        usage: week.usage,
+        excludeIds: (day?.items ?? todayWorkout.items).map(
+          (existing) => existing.exercise_id,
+        ),
+        sessionDate: today,
+      })
+      if (!replacement) {
+        toast("No other matching move in your menu to swap in", "info")
+        return
+      }
+      await replaceSessionItem(item.id, replacement)
+      await load(false)
+      toast(`Swapped in ${replacement.name}`)
+    } catch (err) {
+      console.error("swap today's move:", err)
+      toast(
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not swap that move",
+        "error",
+      )
+    } finally {
+      setSwapBusyId(null)
     }
   }
 
@@ -754,6 +1082,14 @@ export default function HomePage() {
             })}
           </ul>
         </Card>
+
+        {/* ── Today's movement ─────────────────────────────────────── */}
+        <TodayMovementCard
+          workout={home.todayWorkout}
+          today={today}
+          swapBusyId={swapBusyId}
+          onSwap={(item) => void handleSwapTodayItem(item)}
+        />
       </div>
 
       {/* ── Kitchen + Community ─────────────────────────────────── */}

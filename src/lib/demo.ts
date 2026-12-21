@@ -4,7 +4,18 @@
 
 // tables (no anon grants, RLS blocks them anyway). Sign in to see your own data.
 
-import { DAYS, addDays, dateInWeek, startOfWeek, toISODate } from "./dates"
+import {
+  DAYS,
+  addDays,
+  dateInWeek,
+  parseISODate,
+  startOfWeek,
+  toISODate,
+} from "./dates"
+
+import { DEFAULT_WORKOUT_SPLIT, STARTER_EXERCISES } from "./workoutMeta"
+
+import { autoPickExercises } from "./workoutPlan"
 
 import type {
   DashboardSummary,
@@ -16,7 +27,19 @@ import type {
   WeightLogEntry,
 } from "./types"
 
-import type { Activity, ISODate, MealType } from "./types"
+import type {
+  Activity,
+  Exercise,
+  Feel,
+  ISODate,
+  MealType,
+  WorkoutDayView,
+  WorkoutFocusKey,
+  WorkoutItemView,
+  WorkoutSession,
+  WorkoutSplitDay,
+  WorkoutWeek,
+} from "./types"
 
 import type { FeedPost, PostSnapshot } from "./types"
 
@@ -657,7 +680,125 @@ export function buildDemoHome(today: ISODate): HomeData {
     },
 
     todayActivities,
+
+    todayWorkout:
+      buildDemoWorkoutWeek(startOfWeek(parseISODate(today)), today).days.find(
+        (day) => day.date === today,
+      ) ?? null,
   }
+}
+
+export const demoExercises: Exercise[] = STARTER_EXERCISES.map(
+  (exercise, index) => ({
+    id: `demo-ex-${index + 1}`,
+    user_id: DEMO_USER,
+    ...exercise,
+  }),
+)
+
+export const demoWorkoutSplit: WorkoutSplitDay[] = DEFAULT_WORKOUT_SPLIT.map(
+  (focus, index) => ({
+    user_id: DEMO_USER,
+    day_of_week: index,
+    focus_key: focus,
+  }),
+)
+
+function seededRng(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state / 0x100000000
+  }
+}
+
+function hashText(text: string): number {
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return hash >>> 0
+}
+
+const DEMO_DONE_FEELS: Feel[] = ["great", "good", "okay", "good", "great"]
+
+/** Preview-mode week: past non-rest days completed, today/future planned. */
+export function buildDemoWorkoutWeek(
+  weekStart: ISODate,
+  today: ISODate = toISODate(new Date()),
+): WorkoutWeek {
+  const usage: Record<string, ISODate> = {}
+  let completedCount = 0
+
+  const days: WorkoutDayView[] = Array.from({ length: 7 }, (_, index) => {
+    const date = addDays(weekStart, index)
+    const focusKey = (DEFAULT_WORKOUT_SPLIT[index] ?? "rest") as WorkoutFocusKey
+
+    if (focusKey === "rest") {
+      return {
+        date,
+        focus_key: "rest",
+        is_rest_day: true,
+        session: null,
+        items: [],
+      }
+    }
+
+    const picks = autoPickExercises({
+      menu: demoExercises,
+      focusKey,
+      usage,
+      count: 4,
+      sessionDate: date,
+      rng: seededRng(hashText(date)),
+    })
+
+    const isDone = date < today
+    const feel = isDone
+      ? (DEMO_DONE_FEELS[completedCount % DEMO_DONE_FEELS.length] ?? "good")
+      : null
+    if (isDone) completedCount += 1
+
+    const sessionId = `demo-workout-${date}`
+    const session: WorkoutSession = {
+      id: sessionId,
+      user_id: DEMO_USER,
+      date,
+      focus_key: focusKey,
+      duration_min: 30,
+      status: isDone ? "completed" : "planned",
+      feel,
+      notes: null,
+      activity_id: null,
+    }
+
+    const items: WorkoutItemView[] = picks.map((exercise, position) => ({
+      id: `${sessionId}-item-${exercise.id}`,
+      session_id: sessionId,
+      exercise_id: exercise.id,
+      sets: exercise.default_sets,
+      reps: exercise.default_reps,
+      weight_kg: null,
+      is_completed: isDone,
+      position,
+      exercise,
+    }))
+
+    if (isDone) {
+      for (const exercise of picks) usage[exercise.id] = date
+    }
+
+    return {
+      date,
+      focus_key: focusKey,
+      is_rest_day: false,
+      session,
+      items,
+    }
+  })
+
+  return { weekStart, days, usage }
 }
 
 /** A small downward-trending weigh-in series for the signed-out preview. */

@@ -252,6 +252,64 @@ export function Tabs<T extends string>({
   )
 }
 
+/* ── SegmentedControl ───────────────────────────────────────────────── */
+
+export interface SegmentedItem<T extends string> {
+  id: T
+  label: string
+  icon?: ReactNode
+  count?: number
+}
+
+export function SegmentedControl<T extends string>({
+  items,
+  value,
+  onChange,
+  className = "",
+  size = "md",
+}: {
+  items: SegmentedItem<T>[]
+  value: T
+  onChange: (id: T) => void
+  className?: string
+  size?: "sm" | "md"
+}) {
+  return (
+    <div
+      role="tablist"
+      className={`inline-flex items-center rounded-xl border border-border bg-muted/70 p-1 ${className}`}
+    >
+      {items.map((item) => {
+        const active = item.id === value
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(item.id)}
+            className={`inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 font-medium transition-all ${
+              size === "sm" ? "h-8 text-[13px]" : "h-9 text-sm"
+            } ${
+              active
+                ? "bg-card text-foreground shadow-sm shadow-black/[0.04]"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {item.icon}
+            {item.label}
+            {typeof item.count === "number" && (
+              <span className="tabular text-[11px] text-muted-foreground">
+                {item.count}
+              </span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 /* ── Modal / Dialog ─────────────────────────────────────────────────── */
 
 export function Modal({

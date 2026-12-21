@@ -575,3 +575,152 @@ export interface ScannedInventoryItem {
 
   unit: string | null
 }
+
+/* ── Workout planner ───────────────────────────────────────────────────── */
+
+export type ExerciseCategory =
+  | "lower_body"
+
+  | "upper_body"
+
+  | "core"
+
+  | "cardio"
+
+  | "pilates"
+
+  | "full_body"
+
+export type ExerciseEquipment =
+  | "bodyweight"
+
+  | "dumbbell"
+
+  | "fabric_band"
+
+  | "long_pilates_band"
+
+  | "studio"
+
+/** A day's focus: one exercise category, a combo, or a rest day. */
+
+export type WorkoutFocusKey =
+  | ExerciseCategory
+
+  | "cardio_core"
+
+  | "rest"
+
+export type WorkoutSessionStatus = "planned" | "completed" | "skipped"
+
+/** A reusable move in the user's own exercise menu ("whiteboard"). */
+
+export interface Exercise {
+  id: string
+
+  user_id: string
+
+  name: string
+
+  category: ExerciseCategory
+
+  equipment: ExerciseEquipment
+
+  default_sets: number
+
+  /** Free text so "12/side", "30 sec" or "15 min" all fit. */
+
+  default_reps: string
+
+  notes: string | null
+
+  created_at?: string
+}
+
+/** A recurring weekday focus (0 = Monday … 6 = Sunday). */
+
+export interface WorkoutSplitDay {
+  user_id: string
+
+  day_of_week: number
+
+  focus_key: WorkoutFocusKey
+
+  updated_at?: string
+}
+
+/** A concretely dated session — planned picks, then completed. */
+
+export interface WorkoutSession {
+  id: string
+
+  user_id: string
+
+  date: ISODate
+
+  /** Snapshot of the focus the session was done with (completed rows). */
+
+  focus_key: WorkoutFocusKey
+
+  duration_min: number
+
+  status: WorkoutSessionStatus
+
+  feel: Feel | null
+
+  notes: string | null
+
+  /** The linked `activities` row created when the session was completed. */
+
+  activity_id: string | null
+}
+
+export interface WorkoutSessionItem {
+  id: string
+
+  session_id: string
+
+  exercise_id: string
+
+  sets: number
+
+  reps: string
+
+  weight_kg: number | null
+
+  is_completed: boolean
+
+  position: number
+}
+
+/** A session item joined with its menu entry. */
+
+export interface WorkoutItemView extends WorkoutSessionItem {
+  exercise: Exercise | null
+}
+
+/** One effective day in the planner: template focus + any saved session. */
+
+export interface WorkoutDayView {
+  date: ISODate
+
+  focus_key: WorkoutFocusKey
+
+  is_rest_day: boolean
+
+  /** Persisted row, or null when the day is still following the template. */
+
+  session: WorkoutSession | null
+
+  items: WorkoutItemView[]
+}
+
+export interface WorkoutWeek {
+  weekStart: ISODate
+
+  days: WorkoutDayView[]
+
+  /** exerciseId → most recent completed date (drives rotation freshness). */
+
+  usage: Record<string, ISODate>
+}

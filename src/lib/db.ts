@@ -6,9 +6,16 @@
 
 import { supabase, getUserId } from "./supabase"
 
-import { addDays, startOfWeek } from "./dates"
+import { addDays, parseISODate, startOfWeek, toISODate } from "./dates"
 
 import { isKnownActivityName, normalizeActivityName } from "./activityMeta"
+
+import { DEFAULT_WORKOUT_SPLIT, STARTER_EXERCISES } from "./workoutMeta"
+
+import { buildWorkoutActivityDraft } from "./workoutPlan"
+
+import type { AdjustmentResult } from "./workoutPlan"
+import type { GeneratedWorkoutPlan } from "./workoutAi"
 
 import type {
   Meal,
@@ -41,9 +48,27 @@ import type {
   HouseholdMember,
   ScannedInventoryItem,
   WeightLogEntry,
-  WeeklyCheckin,
-} from "./types"
 
+  WeeklyCheckin,
+
+  Exercise,
+
+  Feel,
+
+  WorkoutDayView,
+
+  WorkoutFocusKey,
+
+  WorkoutItemView,
+
+  WorkoutSession,
+
+  WorkoutSessionStatus,
+
+  WorkoutSplitDay,
+
+  WorkoutWeek,
+} from "./types"
 import { STAPLE_ITEMS } from "./staples"
 
 import type { HealthProfile } from "./healthProfile"
@@ -1916,6 +1941,10 @@ export interface HomeData {
   }
 
   todayActivities: Activity[]
+
+  /** Today's effective planner day (null when planner tables aren't ready). */
+
+  todayWorkout: WorkoutDayView | null
 }
 
 /**
@@ -1928,7 +1957,7 @@ export async function getHomeData(date: ISODate): Promise<HomeData> {
 
   const dayEnd = date
 
-  const [profile, plan, meals, inventory, grocery, activities] =
+  const [profile, plan, meals, inventory, grocery, activities, workoutWeek] =
     await Promise.all([
       getUserProfile(),
 
@@ -1941,7 +1970,16 @@ export async function getHomeData(date: ISODate): Promise<HomeData> {
       getGroceryList(weekStart),
 
       getActivities(date, dayEnd),
+
+      getWorkoutWeek(startOfWeek(parseISODate(date))).catch((err) => {
+        console.warn("getHomeData: workout planner unavailable", err)
+
+        return null
+      }),
     ])
+
+  const todayWorkout =
+    workoutWeek?.days.find((day) => day.date === date) ?? null
 
   const mealById = new Map(meals.map((m) => [m.id, m]))
 
@@ -1995,6 +2033,8 @@ export async function getHomeData(date: ISODate): Promise<HomeData> {
     },
 
     todayActivities: activities,
+
+    todayWorkout,
   }
 }
 
@@ -3178,4 +3218,1040 @@ export async function addPlanComment(
   })
 
   if (error) throw new Error(`addPlanComment: ${error.message}`)
+}
+
+/* ── Workout planner ────────────────────────────────────────────────── */
+
+const WORKOUT_MIGRATION_HINT =
+  "Workout planner tables are missing — run supabase/migrations/020_workout_planner.sql in the Supabase SQL editor."
+
+function isMissingWorkoutTable(error: {
+  code?: string | null
+  message?: string | null
+}): boolean {
+  if (!error) return false
+  if (error.code === "42P01" || error.code === "PGRST205") return true
+  const message = error.message ?? ""
+  return /schema cache/i.test(message) && /(exercises|workout_)/i.test(message)
+}
+
+function workoutError(
+  error: { code?: string | null; message?: string | null },
+  context: string,
+): Error {
+  if (isMissingWorkoutTable(error)) return new Error(WORKOUT_MIGRATION_HINT)
+  return new Error(`${context}: ${error.message ?? "request failed"}`)
+}
+
+function mapExercise(row: any): Exercise {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    name: row.name,
+    category: row.category,
+    equipment: row.equipment,
+    default_sets: Number(row.default_sets),
+    default_reps: row.default_reps ?? "10",
+    notes: row.notes ?? null,
+    created_at: row.created_at,
+  }
+}
+
+function mapWorkoutSession(row: any): WorkoutSession {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    date: row.date,
+    focus_key: row.focus_key as WorkoutFocusKey,
+    duration_min: Number(row.duration_min),
+    status: row.status as WorkoutSessionStatus,
+    feel: (row.feel ?? null) as Feel | null,
+    notes: row.notes ?? null,
+    activity_id: row.activity_id ?? null,
+  }
+}
+
+function mapItemRow(row: any, exercise: Exercise | null): WorkoutItemView {
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    exercise_id: row.exercise_id,
+    sets: Number(row.sets),
+    reps: row.reps ?? "10",
+    weight_kg: row.weight_kg != null ? Number(row.weight_kg) : null,
+    is_completed: Boolean(row.is_completed),
+    position: Number(row.position ?? 0),
+    exercise,
+  }
+}
+
+/** Monday = 0 … Sunday = 6, matching WORKOUT day indices. */
+function weekdayIndex(date: ISODate): number {
+  const [y, m, d] = date.split("-").map(Number)
+  return (new Date(y, m - 1, d).getDay() + 6) % 7
+}
+
+function normalizeSets(value: number | undefined, fallback = 3): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(1, Math.round(n))
+}
+
+function normalizeReps(value: string | undefined, fallback = "10"): string {
+  const trimmed = (value ?? "").trim()
+  return trimmed || fallback
+}
+
+export type ExerciseInput = Pick<
+  Exercise,
+  "name" | "category" | "equipment" | "default_sets" | "default_reps" | "notes"
+>
+
+export async function getExercises(): Promise<Exercise[]> {
+  const userId = await getUserId()
+
+  const { data, error } = await supabase
+    .from("exercises")
+    .select("*")
+    .eq("user_id", userId)
+    .order("category", { ascending: true })
+    .order("name", { ascending: true })
+
+  if (error) throw workoutError(error, "getExercises")
+
+  return (data ?? []).map(mapExercise)
+}
+
+export async function addExercise(input: ExerciseInput): Promise<Exercise> {
+  const userId = await getUserId()
+  const name = input.name.trim()
+  if (!name) throw new Error("addExercise: name is required.")
+
+  const { data, error } = await supabase
+    .from("exercises")
+    .insert({
+      user_id: userId,
+      name,
+      category: input.category,
+      equipment: input.equipment,
+      default_sets: normalizeSets(input.default_sets),
+      default_reps: normalizeReps(input.default_reps),
+      notes: input.notes?.trim() || null,
+    })
+    .select("*")
+    .single()
+
+  if (error) throw workoutError(error, "addExercise")
+
+  return mapExercise(data)
+}
+
+/** Insert the starter menu, skipping any move the user already has by name. */
+export async function addStarterExercises(): Promise<Exercise[]> {
+  const userId = await getUserId()
+  const existing = await getExercises()
+  const have = new Set(
+    existing.map((exercise) => exercise.name.trim().toLowerCase()),
+  )
+
+  const rows = STARTER_EXERCISES.filter(
+    (exercise) => !have.has(exercise.name.trim().toLowerCase()),
+  ).map((exercise) => ({
+    user_id: userId,
+    name: exercise.name,
+    category: exercise.category,
+    equipment: exercise.equipment,
+    default_sets: exercise.default_sets,
+    default_reps: exercise.default_reps,
+    notes: exercise.notes,
+  }))
+
+  if (rows.length === 0) return []
+
+  const { data, error } = await supabase
+    .from("exercises")
+    .insert(rows)
+    .select("*")
+
+  if (error) throw workoutError(error, "addStarterExercises")
+
+  return (data ?? []).map(mapExercise)
+}
+
+export async function updateExercise(
+  id: string,
+  changes: Partial<ExerciseInput>,
+): Promise<void> {
+  const userId = await getUserId()
+  const patch: Record<string, unknown> = {}
+
+  if (changes.name !== undefined) {
+    const name = changes.name.trim()
+    if (!name) throw new Error("updateExercise: name is required.")
+    patch.name = name
+  }
+  if (changes.category !== undefined) patch.category = changes.category
+  if (changes.equipment !== undefined) patch.equipment = changes.equipment
+  if (changes.default_sets !== undefined) {
+    patch.default_sets = normalizeSets(changes.default_sets)
+  }
+  if (changes.default_reps !== undefined) {
+    patch.default_reps = normalizeReps(changes.default_reps)
+  }
+  if (changes.notes !== undefined) {
+    patch.notes = changes.notes?.trim() || null
+  }
+
+  if (Object.keys(patch).length === 0) return
+
+  const { error } = await supabase
+    .from("exercises")
+    .update(patch)
+    .eq("id", id)
+    .eq("user_id", userId)
+
+  if (error) throw workoutError(error, "updateExercise")
+}
+
+/** Removes the move from the menu and from every session item (cascade). */
+export async function deleteExercise(id: string): Promise<void> {
+  const userId = await getUserId()
+
+  const { error } = await supabase
+    .from("exercises")
+    .delete()
+    .eq("id", id)
+    .eq("user_id", userId)
+
+  if (error) throw workoutError(error, "deleteExercise")
+}
+
+async function workoutTemplateFocus(
+  userId: string,
+  dayIndex: number,
+): Promise<WorkoutFocusKey> {
+  const { data, error } = await supabase
+    .from("workout_split_days")
+    .select("focus_key")
+    .eq("user_id", userId)
+    .eq("day_of_week", dayIndex)
+    .maybeSingle()
+
+  if (error) throw workoutError(error, "workoutTemplateFocus")
+
+  return (data?.focus_key ??
+    DEFAULT_WORKOUT_SPLIT[dayIndex] ??
+    "rest") as WorkoutFocusKey
+}
+
+export async function getWorkoutSplitDays(): Promise<WorkoutSplitDay[]> {
+  const userId = await getUserId()
+
+  const { data, error } = await supabase
+    .from("workout_split_days")
+    .select("*")
+    .eq("user_id", userId)
+
+  if (error) throw workoutError(error, "getWorkoutSplitDays")
+
+  return (data ?? [])
+    .map((row: any) => ({
+      user_id: row.user_id as string,
+      day_of_week: Number(row.day_of_week),
+      focus_key: row.focus_key as WorkoutFocusKey,
+      updated_at: row.updated_at,
+    }))
+    .sort((a, b) => a.day_of_week - b.day_of_week)
+}
+
+/**
+ * Change one weekday's recurring focus. Setting it to rest also clears any
+ * still-planned sessions on that weekday so they don't linger as stale picks.
+ */
+export async function updateWorkoutSplitDay(
+  dayOfWeek: number,
+  focusKey: WorkoutFocusKey,
+): Promise<void> {
+  if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
+    throw new Error("updateWorkoutSplitDay: invalid weekday.")
+  }
+  const userId = await getUserId()
+
+  const { error } = await supabase.from("workout_split_days").upsert(
+    {
+      user_id: userId,
+      day_of_week: dayOfWeek,
+      focus_key: focusKey,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "user_id,day_of_week" },
+  )
+
+  if (error) throw workoutError(error, "updateWorkoutSplitDay")
+
+  if (focusKey !== "rest") return
+
+  const { data: planned, error: listError } = await supabase
+    .from("workout_sessions")
+    .select("id, date")
+    .eq("user_id", userId)
+    .eq("status", "planned")
+
+  if (listError) throw workoutError(listError, "updateWorkoutSplitDay")
+
+  const ids = (planned ?? [])
+    .filter((row: any) => weekdayIndex(row.date) === dayOfWeek)
+    .map((row: any) => row.id as string)
+
+  if (ids.length === 0) return
+
+  const { error: deleteError } = await supabase
+    .from("workout_sessions")
+    .delete()
+    .in("id", ids)
+
+  if (deleteError) throw workoutError(deleteError, "updateWorkoutSplitDay")
+}
+
+/**
+ * One week of the planner: template focus for free days, persisted picks for
+ * planned days, and the stored snapshot for completed days. `usage` maps an
+ * exercise id to the most recent date it was completed (drives rotation).
+ */
+export async function getWorkoutWeek(
+  weekStart: ISODate,
+): Promise<WorkoutWeek> {
+  const userId = await getUserId()
+  const weekEnd = addDays(weekStart, 6)
+
+  const [splitRes, sessionsRes, completedRes] = await Promise.all([
+    supabase.from("workout_split_days").select("*").eq("user_id", userId),
+    supabase
+      .from("workout_sessions")
+      .select("*")
+      .eq("user_id", userId)
+      .gte("date", weekStart)
+      .lte("date", weekEnd),
+    supabase
+      .from("workout_sessions")
+      .select("id, date")
+      .eq("user_id", userId)
+      .eq("status", "completed"),
+  ])
+
+  const firstError = splitRes.error ?? sessionsRes.error ?? completedRes.error
+  if (firstError) throw workoutError(firstError, "getWorkoutWeek")
+
+  const sessions = (sessionsRes.data ?? []).map(mapWorkoutSession)
+  const sessionIds = sessions.map((session) => session.id)
+
+  let itemRows: any[] = []
+  if (sessionIds.length > 0) {
+    const { data, error } = await supabase
+      .from("workout_session_items")
+      .select("*")
+      .in("session_id", sessionIds)
+      .order("position", { ascending: true })
+
+    if (error) throw workoutError(error, "getWorkoutWeek")
+    itemRows = data ?? []
+  }
+
+  const exerciseIds = [
+    ...new Set(itemRows.map((row: any) => row.exercise_id as string)),
+  ]
+  const exerciseById = new Map<string, Exercise>()
+  if (exerciseIds.length > 0) {
+    const { data, error } = await supabase
+      .from("exercises")
+      .select("*")
+      .in("id", exerciseIds)
+
+    if (error) throw workoutError(error, "getWorkoutWeek")
+    for (const row of data ?? []) {
+      const exercise = mapExercise(row)
+      exerciseById.set(exercise.id, exercise)
+    }
+  }
+
+  const itemsBySession = new Map<string, WorkoutItemView[]>()
+  for (const row of itemRows) {
+    const view = mapItemRow(row, exerciseById.get(row.exercise_id) ?? null)
+    const list = itemsBySession.get(view.session_id) ?? []
+    list.push(view)
+    itemsBySession.set(view.session_id, list)
+  }
+  for (const list of itemsBySession.values()) {
+    list.sort((a, b) => a.position - b.position)
+  }
+
+  const completed = completedRes.data ?? []
+  const completedIds = completed.map((row: any) => row.id as string)
+  const dateBySession = new Map<string, ISODate>(
+    completed.map((row: any) => [row.id as string, row.date as ISODate]),
+  )
+  const usage: Record<string, ISODate> = {}
+
+  if (completedIds.length > 0) {
+    const { data, error } = await supabase
+      .from("workout_session_items")
+      .select("session_id, exercise_id")
+      .in("session_id", completedIds)
+
+    if (error) throw workoutError(error, "getWorkoutWeek")
+    for (const row of data ?? []) {
+      const date = dateBySession.get(row.session_id)
+      if (!date) continue
+      const previous = usage[row.exercise_id]
+      if (!previous || date > previous) usage[row.exercise_id] = date
+    }
+  }
+
+  const splitByDay = new Map<number, WorkoutFocusKey>()
+  for (const row of splitRes.data ?? []) {
+    splitByDay.set(Number(row.day_of_week), row.focus_key as WorkoutFocusKey)
+  }
+  const sessionByDate = new Map(sessions.map((session) => [session.date, session]))
+
+  const days: WorkoutDayView[] = Array.from({ length: 7 }, (_, index) => {
+    const date = addDays(weekStart, index)
+    const session = sessionByDate.get(date) ?? null
+    const templateFocus = (splitByDay.get(index) ??
+      DEFAULT_WORKOUT_SPLIT[index] ??
+      "rest") as WorkoutFocusKey
+
+    // Completed/skipped keep the focus they were recorded with.
+    if (session && (session.status === "completed" || session.status === "skipped")) {
+      return {
+        date,
+        focus_key: session.focus_key,
+        is_rest_day: session.focus_key === "rest",
+        session,
+        items:
+          session.status === "completed"
+            ? (itemsBySession.get(session.id) ?? [])
+            : [],
+      }
+    }
+
+    // Planned sessions follow the recurring weekday template.
+    if (templateFocus === "rest") {
+      return {
+        date,
+        focus_key: "rest",
+        is_rest_day: true,
+        session: null,
+        items: [],
+      }
+    }
+
+    const planned =
+      session && session.status === "planned"
+        ? { ...session, focus_key: templateFocus }
+        : null
+
+    return {
+      date,
+      focus_key: templateFocus,
+      is_rest_day: false,
+      session: planned,
+      items: planned ? (itemsBySession.get(planned.id) ?? []) : [],
+    }
+  })
+
+  return { weekStart, days, usage }
+}
+
+/** Get or create the planned session for a date, following its weekday template. */
+export async function ensureWorkoutSession(
+  date: ISODate,
+): Promise<WorkoutSession> {
+  const userId = await getUserId()
+  const dayIndex = weekdayIndex(date)
+  const focusKey = await workoutTemplateFocus(userId, dayIndex)
+
+  if (focusKey === "rest") {
+    throw new Error("Rest day — no workout session needed.")
+  }
+
+  const { data: existing, error: existingError } = await supabase
+    .from("workout_sessions")
+    .select("*")
+    .eq("user_id", userId)
+    .eq("date", date)
+    .maybeSingle()
+
+  if (existingError) throw workoutError(existingError, "ensureWorkoutSession")
+
+  if (existing) {
+    const session = mapWorkoutSession(existing)
+    if (session.status === "completed") return session
+    if (session.status === "planned" && session.focus_key === focusKey) {
+      return session
+    }
+
+    const { data: updated, error: updateError } = await supabase
+      .from("workout_sessions")
+      .update({
+        focus_key: focusKey,
+        status: "planned",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", session.id)
+      .eq("user_id", userId)
+      .select("*")
+      .single()
+
+    if (updateError) throw workoutError(updateError, "ensureWorkoutSession")
+    return mapWorkoutSession(updated)
+  }
+
+  const { data: inserted, error: insertError } = await supabase
+    .from("workout_sessions")
+    .insert({
+      user_id: userId,
+      date,
+      focus_key: focusKey,
+      duration_min: 30,
+      status: "planned",
+    })
+    .select("*")
+    .single()
+
+  if (insertError) {
+    if (insertError.code === "23505") {
+      const { data: raced, error: raceError } = await supabase
+        .from("workout_sessions")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("date", date)
+        .maybeSingle()
+      if (raceError) throw workoutError(raceError, "ensureWorkoutSession")
+      if (raced) return mapWorkoutSession(raced)
+    }
+    throw workoutError(insertError, "ensureWorkoutSession")
+  }
+
+  return mapWorkoutSession(inserted)
+}
+
+async function nextSessionPosition(sessionId: string): Promise<number> {
+  const { data, error } = await supabase
+    .from("workout_session_items")
+    .select("position")
+    .eq("session_id", sessionId)
+    .order("position", { ascending: false })
+    .limit(1)
+
+  if (error) throw workoutError(error, "addSessionExercise")
+
+  return (data && data[0] ? Number(data[0].position) : -1) + 1
+}
+
+export async function addSessionExercise(
+  sessionId: string,
+  exercise: Exercise,
+  overrides?: { sets?: number; reps?: string; weight_kg?: number | null },
+): Promise<WorkoutItemView> {
+  const { data: existing, error: existingError } = await supabase
+    .from("workout_session_items")
+    .select("*")
+    .eq("session_id", sessionId)
+    .eq("exercise_id", exercise.id)
+    .maybeSingle()
+
+  if (existingError) throw workoutError(existingError, "addSessionExercise")
+  if (existing) return mapItemRow(existing, exercise)
+
+  const position = await nextSessionPosition(sessionId)
+  const { data, error } = await supabase
+    .from("workout_session_items")
+    .insert({
+      session_id: sessionId,
+      exercise_id: exercise.id,
+      sets: normalizeSets(overrides?.sets, exercise.default_sets || 3),
+      reps: normalizeReps(overrides?.reps, exercise.default_reps || "10"),
+      weight_kg: overrides?.weight_kg ?? null,
+      is_completed: false,
+      position,
+    })
+    .select("*")
+    .single()
+
+  if (error) {
+    if (error.code === "23505") {
+      const { data: raced } = await supabase
+        .from("workout_session_items")
+        .select("*")
+        .eq("session_id", sessionId)
+        .eq("exercise_id", exercise.id)
+        .maybeSingle()
+      if (raced) return mapItemRow(raced, exercise)
+    }
+    throw workoutError(error, "addSessionExercise")
+  }
+
+  return mapItemRow(data, exercise)
+}
+
+/**
+ * Replace a planned session's picks with `exercises`, in order. Edits already
+ * made to a move that stays in the list are kept; new moves start at defaults.
+ */
+export async function replaceSessionExercises(
+  sessionId: string,
+  exercises: Exercise[],
+): Promise<WorkoutItemView[]> {
+  const { data: existingRows, error: existingError } = await supabase
+    .from("workout_session_items")
+    .select("*")
+    .eq("session_id", sessionId)
+
+  if (existingError) {
+    throw workoutError(existingError, "replaceSessionExercises")
+  }
+  const previousByExercise = new Map<string, any>(
+    (existingRows ?? []).map((row: any) => [row.exercise_id, row]),
+  )
+
+  const { error: deleteError } = await supabase
+    .from("workout_session_items")
+    .delete()
+    .eq("session_id", sessionId)
+
+  if (deleteError) throw workoutError(deleteError, "replaceSessionExercises")
+
+  const unique: Exercise[] = []
+  const seen = new Set<string>()
+  for (const exercise of exercises) {
+    if (seen.has(exercise.id)) continue
+    seen.add(exercise.id)
+    unique.push(exercise)
+  }
+  if (unique.length === 0) return []
+
+  const rows = unique.map((exercise, index) => {
+    const previous = previousByExercise.get(exercise.id)
+    return {
+      session_id: sessionId,
+      exercise_id: exercise.id,
+      sets: previous ? Number(previous.sets) : normalizeSets(exercise.default_sets),
+      reps: previous ? previous.reps : normalizeReps(exercise.default_reps),
+      weight_kg: previous ? previous.weight_kg : null,
+      is_completed: previous ? Boolean(previous.is_completed) : false,
+      position: index,
+    }
+  })
+
+  const { data, error } = await supabase
+    .from("workout_session_items")
+    .insert(rows)
+    .select("*")
+
+  if (error) throw workoutError(error, "replaceSessionExercises")
+
+  const exerciseById = new Map(unique.map((exercise) => [exercise.id, exercise]))
+  return (data ?? [])
+    .map((row: any) => mapItemRow(row, exerciseById.get(row.exercise_id) ?? null))
+    .sort((a, b) => a.position - b.position)
+}
+
+export interface WorkoutItemChanges {
+  sets?: number
+  reps?: string
+  weight_kg?: number | null
+  is_completed?: boolean
+}
+
+export async function updateSessionItem(
+  itemId: string,
+  changes: WorkoutItemChanges,
+): Promise<void> {
+  const patch: Record<string, unknown> = {}
+
+  if (changes.sets !== undefined) patch.sets = normalizeSets(changes.sets)
+  if (changes.reps !== undefined) patch.reps = normalizeReps(changes.reps)
+  if (changes.weight_kg !== undefined) {
+    if (changes.weight_kg == null || !Number.isFinite(changes.weight_kg)) {
+      patch.weight_kg = null
+    } else {
+      patch.weight_kg = Math.round(changes.weight_kg * 100) / 100
+    }
+  }
+  if (changes.is_completed !== undefined) {
+    patch.is_completed = changes.is_completed
+  }
+
+  if (Object.keys(patch).length === 0) return
+
+  const { error } = await supabase
+    .from("workout_session_items")
+    .update(patch)
+    .eq("id", itemId)
+
+  if (error) throw workoutError(error, "updateSessionItem")
+}
+
+export async function removeSessionItem(itemId: string): Promise<void> {
+  const { error } = await supabase
+    .from("workout_session_items")
+    .delete()
+    .eq("id", itemId)
+
+  if (error) throw workoutError(error, "removeSessionItem")
+}
+
+/** Swap one session item for another menu exercise in the same slot. */
+export async function replaceSessionItem(
+  itemId: string,
+  replacement: Exercise,
+): Promise<WorkoutItemView> {
+  const { data: existing, error: existingError } = await supabase
+    .from("workout_session_items")
+    .select("*")
+    .eq("id", itemId)
+    .maybeSingle()
+
+  if (existingError) throw workoutError(existingError, "replaceSessionItem")
+  if (!existing) throw new Error("That move is no longer in this session.")
+
+  const { data: duplicate, error: duplicateError } = await supabase
+    .from("workout_session_items")
+    .select("id")
+    .eq("session_id", existing.session_id)
+    .eq("exercise_id", replacement.id)
+    .neq("id", itemId)
+    .maybeSingle()
+
+  if (duplicateError) throw workoutError(duplicateError, "replaceSessionItem")
+  if (duplicate) {
+    throw new Error(`${replacement.name} is already in this session.`)
+  }
+
+  const { data, error } = await supabase
+    .from("workout_session_items")
+    .update({
+      exercise_id: replacement.id,
+      sets: normalizeSets(replacement.default_sets),
+      reps: normalizeReps(replacement.default_reps),
+      weight_kg: null,
+      is_completed: false,
+    })
+    .eq("id", itemId)
+    .select("*")
+    .single()
+
+  if (error) throw workoutError(error, "replaceSessionItem")
+
+  return mapItemRow(data, replacement)
+}
+
+export async function applyWorkoutAdjustment(
+  sessionId: string,
+  result: AdjustmentResult,
+): Promise<void> {
+  if (!result.changed) return
+
+  for (const update of result.updates) {
+    await updateSessionItem(update.itemId, { sets: update.sets })
+  }
+
+  if (result.removedIds.length > 0) {
+    const { error } = await supabase
+      .from("workout_session_items")
+      .delete()
+      .in("id", result.removedIds)
+
+    if (error) throw workoutError(error, "applyWorkoutAdjustment")
+  }
+
+  for (const addition of result.added) {
+    await addSessionExercise(sessionId, addition.exercise, {
+      sets: addition.sets,
+      reps: addition.reps,
+    })
+  }
+
+  const { error } = await supabase
+    .from("workout_sessions")
+    .update({
+      duration_min: Math.max(1, Math.round(result.durationMin)),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", sessionId)
+
+  if (error) throw workoutError(error, "applyWorkoutAdjustment")
+}
+
+export interface CompleteWorkoutInput {
+  feel: Feel | null
+  durationMin: number
+  notes?: string | null
+}
+
+/**
+ * Finish a session: mark it completed, stamp every item done, and bridge it
+ * into the `activities` journal as one completed row (create or update).
+ */
+export async function completeWorkoutSession(
+  sessionId: string,
+  finish: CompleteWorkoutInput,
+): Promise<WorkoutSession> {
+  const userId = await getUserId()
+
+  const { data: sessionRow, error: sessionError } = await supabase
+    .from("workout_sessions")
+    .select("*")
+    .eq("id", sessionId)
+    .eq("user_id", userId)
+    .maybeSingle()
+
+  if (sessionError) throw workoutError(sessionError, "completeWorkoutSession")
+  if (!sessionRow) throw new Error("That session no longer exists.")
+
+  const session = mapWorkoutSession(sessionRow)
+
+  const { data: itemRows, error: itemsError } = await supabase
+    .from("workout_session_items")
+    .select("*")
+    .eq("session_id", session.id)
+    .order("position", { ascending: true })
+
+  if (itemsError) throw workoutError(itemsError, "completeWorkoutSession")
+  const rows = itemRows ?? []
+  if (rows.length === 0) {
+    throw new Error("Pick at least one move before you finish.")
+  }
+
+  const exerciseIds = [
+    ...new Set(rows.map((row: any) => row.exercise_id as string)),
+  ]
+  const { data: exerciseRows, error: exerciseError } = await supabase
+    .from("exercises")
+    .select("*")
+    .in("id", exerciseIds)
+
+  if (exerciseError) throw workoutError(exerciseError, "completeWorkoutSession")
+  const exerciseById = new Map<string, Exercise>()
+  for (const row of exerciseRows ?? []) {
+    const exercise = mapExercise(row)
+    exerciseById.set(exercise.id, exercise)
+  }
+
+  const items: WorkoutItemView[] = rows.map((row: any) =>
+    mapItemRow(row, exerciseById.get(row.exercise_id) ?? null),
+  )
+
+  let focusKey = session.focus_key
+  if (session.status !== "completed") {
+    const template = await workoutTemplateFocus(
+      userId,
+      weekdayIndex(session.date),
+    )
+    if (template === "rest") {
+      throw new Error("This day is a rest day now — nothing to log.")
+    }
+    focusKey = template
+  }
+
+  const durationMin = Math.max(
+    1,
+    Math.round(Number(finish.durationMin) || session.duration_min || 30),
+  )
+  const notes = finish.notes?.trim() || null
+  const draft = buildWorkoutActivityDraft({
+    date: session.date,
+    focusKey,
+    items,
+    durationMin,
+    feel: finish.feel ?? null,
+    notes,
+  })
+
+  let activityId = session.activity_id
+  if (activityId) {
+    try {
+      await updateActivity(activityId, draft)
+    } catch (err) {
+      console.warn("completeWorkoutSession: activity update failed", err)
+      activityId = null
+    }
+  }
+  if (!activityId) {
+    const activity = await addActivity(draft)
+    activityId = activity.id
+  }
+
+  const { data: updatedRow, error: updateError } = await supabase
+    .from("workout_sessions")
+    .update({
+      focus_key: focusKey,
+      duration_min: durationMin,
+      status: "completed",
+      feel: finish.feel ?? null,
+      notes,
+      activity_id: activityId,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", session.id)
+    .eq("user_id", userId)
+    .select("*")
+    .single()
+
+  if (updateError) throw workoutError(updateError, "completeWorkoutSession")
+
+  const { error: tickError } = await supabase
+    .from("workout_session_items")
+    .update({ is_completed: true })
+    .eq("session_id", session.id)
+
+  if (tickError) throw workoutError(tickError, "completeWorkoutSession")
+
+  return mapWorkoutSession(updatedRow)
+}
+
+export interface ApplyGeneratedWorkoutPlanOptions {
+  sessionMinutes: number
+  today?: ISODate
+}
+
+export interface AppliedWorkoutPlanSummary {
+  addedMoves: number
+  reusedMoves: number
+  scheduledDays: number
+  preservedDays: number
+}
+
+export async function applyGeneratedWorkoutPlan(
+  plan: GeneratedWorkoutPlan,
+  options: ApplyGeneratedWorkoutPlanOptions,
+): Promise<AppliedWorkoutPlanSummary> {
+  if (plan.days.length !== 7) {
+    throw new Error("applyGeneratedWorkoutPlan: plan needs 7 days.")
+  }
+  const userId = await getUserId()
+  const today = options.today ?? toISODate(new Date())
+  const weekStart = startOfWeek(parseISODate(today))
+  const weekEnd = addDays(weekStart, 6)
+  const minutes = Math.max(1, Math.round(options.sessionMinutes || 30))
+  const now = new Date().toISOString()
+
+  const existing = await getExercises()
+  const menuByName = new Map<string, Exercise>()
+  for (const exercise of existing) {
+    menuByName.set(exercise.name.trim().toLowerCase(), exercise)
+  }
+
+  const reusedMoves = plan.menu.filter((exercise) =>
+    menuByName.has(exercise.name.trim().toLowerCase()),
+  ).length
+  const newMoves = plan.menu.filter(
+    (exercise) => !menuByName.has(exercise.name.trim().toLowerCase()),
+  )
+  if (newMoves.length > 0) {
+    const { data, error } = await supabase
+      .from("exercises")
+      .insert(
+        newMoves.map((exercise) => ({
+          user_id: userId,
+          name: exercise.name.trim(),
+          category: exercise.category,
+          equipment: exercise.equipment,
+          default_sets: normalizeSets(exercise.sets),
+          default_reps: normalizeReps(exercise.reps),
+          notes: exercise.notes?.trim() || null,
+        })),
+      )
+      .select("*")
+
+    if (error) throw workoutError(error, "applyGeneratedWorkoutPlan")
+
+    for (const row of data ?? []) {
+      const exercise = mapExercise(row)
+      menuByName.set(exercise.name.trim().toLowerCase(), exercise)
+    }
+  }
+
+  const { error: clearError } = await supabase
+    .from("workout_sessions")
+    .delete()
+    .eq("user_id", userId)
+    .eq("status", "planned")
+    .gte("date", today)
+
+  if (clearError) throw workoutError(clearError, "applyGeneratedWorkoutPlan")
+
+  const { error: splitError } = await supabase
+    .from("workout_split_days")
+    .upsert(
+      plan.days.map((day, index) => ({
+        user_id: userId,
+        day_of_week: index,
+        focus_key: day.focus_key,
+        updated_at: now,
+      })),
+      { onConflict: "user_id,day_of_week" },
+    )
+
+  if (splitError) throw workoutError(splitError, "applyGeneratedWorkoutPlan")
+
+  const { data: keptRows, error: keptError } = await supabase
+    .from("workout_sessions")
+    .select("date, status")
+    .eq("user_id", userId)
+    .gte("date", weekStart)
+    .lte("date", weekEnd)
+    .in("status", ["completed", "skipped"])
+
+  if (keptError) throw workoutError(keptError, "applyGeneratedWorkoutPlan")
+
+  const preservedDates = new Set(
+    (keptRows ?? []).map((row: any) => row.date as ISODate),
+  )
+  const startIndex = weekdayIndex(today)
+  let scheduledDays = 0
+  let preservedDays = 0
+
+  for (let index = startIndex; index < 7; index++) {
+    const day = plan.days[index]
+    if (day.focus_key === "rest") continue
+    const date = addDays(weekStart, index)
+    if (preservedDates.has(date)) {
+      preservedDays += 1
+      continue
+    }
+    const picks: Exercise[] = []
+    for (const moveName of day.moves) {
+      const exercise = menuByName.get(moveName.trim().toLowerCase())
+      if (exercise) picks.push(exercise)
+    }
+    if (picks.length === 0) continue
+
+    const session = await ensureWorkoutSession(date)
+    if (session.status === "completed" || session.status === "skipped") {
+      preservedDays += 1
+      continue
+    }
+
+    const { error: durationError } = await supabase
+      .from("workout_sessions")
+      .update({
+        duration_min: minutes,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", session.id)
+      .eq("user_id", userId)
+
+    if (durationError) throw workoutError(durationError, "applyGeneratedWorkoutPlan")
+
+    await replaceSessionExercises(session.id, picks)
+    scheduledDays += 1
+  }
+
+  return {
+    addedMoves: newMoves.length,
+    reusedMoves,
+    scheduledDays,
+    preservedDays,
+  }
 }

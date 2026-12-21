@@ -22,6 +22,7 @@ import {
   getHealthProfile,
   getWeeklyCheckins,
   getUserProfile,
+  getWorkoutWeek,
   getWeightLogs,
   saveWeeklyCheckin,
   updateWeeklyCheckinNote,
@@ -47,20 +48,21 @@ import type {
   WeeklyCheckin,
   WeeklyProgressReport,
   WeightLogEntry,
+  WorkoutWeek,
 } from "../lib/types"
-
 import {
   ACTIVITY_ICONS,
   ACTIVITY_LABELS,
   activityDisplayLabel,
 } from "../lib/activityMeta"
 
+import { WORKOUT_FOCUS_LABELS } from "../lib/workoutMeta"
 import {
   buildDemoActivities,
   buildDemoWeightLogs,
+  buildDemoWorkoutWeek,
   demoProfile,
 } from "../lib/demo"
-
 import { sumCompletedBurn } from "../lib/calorieEstimate"
 
 import { analyzeWeeklyProgress } from "../lib/gemini"
@@ -203,6 +205,8 @@ export default function ProgressPage() {
 
   const [activities, setActivities] = useState<Activity[]>([])
 
+  const [workoutWeek, setWorkoutWeek] = useState<WorkoutWeek | null>(null)
+
   const [weightLogs, setWeightLogs] = useState<WeightLogEntry[]>([])
 
   const [checkins, setCheckins] = useState<WeeklyCheckin[]>([])
@@ -237,6 +241,8 @@ export default function ProgressPage() {
 
       setActivities(buildDemoActivities(PERIOD_START, TODAY))
 
+      setWorkoutWeek(buildDemoWorkoutWeek(WEEK_START, TODAY))
+
       setWeightLogs(buildDemoWeightLogs())
 
       setCheckins([])
@@ -256,14 +262,21 @@ export default function ProgressPage() {
       getWeightLogs(PERIOD_START, TODAY),
 
       getWeeklyCheckins(),
+
+      getWorkoutWeek(WEEK_START).catch((err) => {
+        console.warn("progress workout week:", err)
+        return null
+      }),
     ])
 
-      .then(([p, acts, weights, checks]) => {
+      .then(([p, acts, weights, checks, week]) => {
         if (cancelled) return
 
         setProfile(p)
 
         setActivities(acts)
+
+        setWorkoutWeek(week)
 
         setWeightLogs(weights)
 
@@ -407,6 +420,16 @@ export default function ProgressPage() {
     .filter((a) => a.status === "planned")
 
     .reduce((s, a) => s + a.duration_min, 0)
+
+  const trainingDays = workoutWeek
+    ? workoutWeek.days.filter(
+        (day) => !day.is_rest_day && day.focus_key !== "rest",
+      )
+    : []
+
+  const workoutsDone = trainingDays.filter(
+    (day) => day.session?.status === "completed",
+  ).length
 
   const thisWeekMinutes = activities
 
@@ -1089,19 +1112,71 @@ export default function ProgressPage() {
           />
           {loading ? (
             <CardSkeleton rows={3} />
-          ) : activities.length === 0 ? (
-            <div className="py-8 text-center">
-              <p className="text-sm text-muted-foreground">
-                No activity in this period.
-              </p>
-              <Link
-                to="/activity"
-                className="mt-2 inline-block text-sm text-primary hover:underline"
-              >
-                Log an activity →
-              </Link>
-            </div>
           ) : (
+            <>
+              {trainingDays.length > 0 && (
+                <div className="mb-4 rounded-xl border border-border bg-background px-3.5 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[13px] font-medium text-foreground">
+                      {workoutsDone} of {trainingDays.length} planned{" "}
+                      {trainingDays.length === 1 ? "workout" : "workouts"} done
+                    </p>
+                    <Link
+                      to="/plan?tab=workouts"
+                      className="text-xs font-medium text-primary hover:underline"
+                    >
+                      Open plan
+                    </Link>
+                  </div>
+                  <ol className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    {trainingDays.map((day) => {
+                      const status = day.session?.status ?? "planned"
+                      const done = status === "completed"
+                      const skipped = status === "skipped"
+                      const dotCls = done
+                        ? "border-primary bg-primary"
+                        : skipped
+                          ? "border-border bg-muted"
+                          : "border-primary/50 bg-card"
+                      const statusLabel = done
+                        ? "done"
+                        : skipped
+                          ? "skipped"
+                          : "planned"
+                      return (
+                        <li key={day.date} className="flex items-center gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            className={`h-2.5 w-2.5 shrink-0 rounded-full border ${dotCls}`}
+                          />
+                          <span className="text-[11px] text-muted-foreground">
+                            {parseISODate(day.date).toLocaleDateString(
+                              undefined,
+                              { weekday: "short" },
+                            )}
+                          </span>
+                          <span className="sr-only">
+                            {WORKOUT_FOCUS_LABELS[day.focus_key]} — {statusLabel}
+                          </span>
+                        </li>
+                      )
+                    })}
+                  </ol>
+                </div>
+              )}
+              {activities.length === 0 ? (
+                <div className="py-8 text-center">
+                  <p className="text-sm text-muted-foreground">
+                    No activity in this period.
+                  </p>
+                  <Link
+                    to="/activity"
+                    className="mt-2 inline-block text-sm text-primary hover:underline"
+                  >
+                    Log an activity →
+                  </Link>
+                </div>
+              ) : (
             <>
               <div className="flex items-end justify-between gap-3">
                 <div>
@@ -1191,6 +1266,8 @@ export default function ProgressPage() {
                   ))}
                 </div>
               </div>
+            </>
+              )}
             </>
           )}
         </Card>

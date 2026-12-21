@@ -13,6 +13,12 @@ import type {
   WeightLogEntry,
 } from "./types"
 import type { HealthAvoidItem } from "./healthProfile"
+import {
+  buildWorkoutPlanPrompt,
+  validateGeneratedWorkoutPlan,
+  type GeneratedWorkoutPlan,
+  type WorkoutAiAnswers,
+} from "./workoutAi"
 
 const GEMINI_API_KEY = import.meta.env.VITE_GEMINI_API_KEY as string | undefined
 const DEFAULT_MODEL =
@@ -121,6 +127,24 @@ async function callGeminiParts<T>(parts: GeminiPart[]): Promise<T> {
 
 export function callGeminiJSON<T>(prompt: string): Promise<T> {
   return callGeminiParts<T>([{ text: prompt }])
+}
+
+export async function generateWorkoutPlan(
+  answers: WorkoutAiAnswers,
+): Promise<GeneratedWorkoutPlan> {
+  const raw = await callGeminiJSON<unknown>(buildWorkoutPlanPrompt(answers))
+  const first = validateGeneratedWorkoutPlan(raw, answers)
+  if (first.plan) return first.plan
+
+  console.warn("generateWorkoutPlan: retrying after", first.issues)
+  const retryRaw = await callGeminiJSON<unknown>(
+    buildWorkoutPlanPrompt(answers, first.issues),
+  )
+  const second = validateGeneratedWorkoutPlan(retryRaw, answers)
+  if (second.plan) return second.plan
+
+  console.warn("generateWorkoutPlan: invalid response", second.issues)
+  throw new Error("The AI plan came back incomplete. Please try again.")
 }
 
 export async function suggestIngredients(mealName: string): Promise<string[]> {
