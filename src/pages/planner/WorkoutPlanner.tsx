@@ -25,6 +25,7 @@ import WorkoutAiModal from "../../components/workout/WorkoutAiModal"
 import AutoPickControl from "../../components/workout/AutoPickControl"
 import RepsStepper from "../../components/workout/RepsStepper"
 import MuscleFocusCard from "../../components/workout/MuscleFocusCard"
+import ExerciseMuscleModal from "../../components/workout/ExerciseMuscleModal"
 import {
   addExercise,
   addSessionExercise,
@@ -148,6 +149,7 @@ interface DayCardProps {
   onReps: (item: WorkoutItemView, reps: string) => void
   onRepsBlur: (item: WorkoutItemView) => void
   onAdjust: (day: WorkoutDayView, kind: AdjustmentKind) => void
+  onShowMuscles: (exercise: Exercise) => void
 }
 
 function DayCard({
@@ -163,11 +165,11 @@ function DayCard({
   onReps,
   onRepsBlur,
   onAdjust,
+  onShowMuscles,
 }: DayCardProps) {
   const [pickCount, setPickCount] = useState<AutoPickCount>(
     DEFAULT_AUTO_PICK_COUNT,
   )
-  const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set())
   const status = day.session?.status ?? null
   const isCompleted = status === "completed"
   const isSkipped = status === "skipped"
@@ -188,15 +190,6 @@ function DayCard({
     : isCompleted
       ? "Completed focus"
       : "Skipped this week"
-
-  function toggleItemExpanded(itemId: string) {
-    setExpandedItems((prev) => {
-      const next = new Set(prev)
-      if (next.has(itemId)) next.delete(itemId)
-      else next.add(itemId)
-      return next
-    })
-  }
 
   return (
     <div
@@ -283,14 +276,25 @@ function DayCard({
                   <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-sage text-secondary-foreground">
                     <Check size={10} />
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="break-words text-[13px] font-medium text-foreground">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (item.exercise) onShowMuscles(item.exercise)
+                    }}
+                    disabled={!item.exercise}
+                    aria-haspopup="dialog"
+                    title={item.exercise ? "View muscles worked" : undefined}
+                    className={`min-w-0 flex-1 text-left text-foreground transition-colors ${
+                      item.exercise ? "hover:text-primary" : ""
+                    }`}
+                  >
+                    <span className="block break-words text-[13px] font-medium">
                       {item.exercise?.name ?? "Move no longer in menu"}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
+                    </span>
+                    <span className="block text-[11px] text-muted-foreground">
                       {itemLine(item)}
-                    </p>
-                  </div>
+                    </span>
+                  </button>
                 </li>
               ))}
             </ul>
@@ -359,27 +363,32 @@ function DayCard({
             {items.map((item) => {
               const name = item.exercise?.name ?? "Move no longer in menu"
               const swapping = busy === `${day.date}:swap:${item.id}`
-              const expanded = expandedItems.has(item.id)
               const unitLabel = parseWorkoutReps(item.reps).unitLabel
               return (
                 <li
                   key={item.id}
                   onClick={(event) => {
+                    if (!item.exercise) return
                     if ((event.target as HTMLElement).closest("button, input")) {
                       return
                     }
-                    toggleItemExpanded(item.id)
+                    onShowMuscles(item.exercise)
                   }}
-                  className="cursor-pointer rounded-xl border border-border bg-background px-2.5 py-2"
+                  className={`rounded-xl border border-border bg-background px-2.5 py-2 ${
+                    item.exercise ? "cursor-pointer" : ""
+                  }`}
                 >
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => toggleItemExpanded(item.id)}
-                      aria-expanded={expanded}
-                      title={expanded ? "Collapse" : "Show full name"}
-                      className={`min-w-0 flex-1 cursor-pointer text-left text-[13px] font-medium text-foreground transition-colors hover:text-primary ${
-                        expanded ? "break-words" : "truncate"
+                      onClick={() => {
+                        if (item.exercise) onShowMuscles(item.exercise)
+                      }}
+                      disabled={!item.exercise}
+                      aria-haspopup="dialog"
+                      title={item.exercise ? "View muscles worked" : undefined}
+                      className={`min-w-0 flex-1 truncate rounded-md text-left text-[13px] font-medium text-foreground transition-colors ${
+                        item.exercise ? "hover:text-primary" : ""
                       }`}
                     >
                       {name}
@@ -532,6 +541,7 @@ export default function WorkoutPlanner({
 
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
+  const [muscleExercise, setMuscleExercise] = useState<Exercise | null>(null)
   const [pickerDate, setPickerDate] = useState<ISODate | null>(null)
   const [focusDate, setFocusDate] = useState<ISODate | null>(null)
   const [selectedDate, setSelectedDate] = useState<ISODate | null>(null)
@@ -1216,6 +1226,7 @@ export default function WorkoutPlanner({
                 onReps={handleUpdateReps}
                 onRepsBlur={handleRepsBlur}
                 onAdjust={(day, kind) => void handleAdjust(day, kind)}
+                onShowMuscles={(exercise) => setMuscleExercise(exercise)}
               />
             )}
           </div>
@@ -1238,6 +1249,7 @@ export default function WorkoutPlanner({
                 onReps={handleUpdateReps}
                 onRepsBlur={handleRepsBlur}
                 onAdjust={(target, kind) => void handleAdjust(target, kind)}
+                onShowMuscles={(exercise) => setMuscleExercise(exercise)}
               />
             ))}
           </div>
@@ -1281,6 +1293,14 @@ export default function WorkoutPlanner({
           if (focusDay) await handleApplyFocus(focusDay, focusKey)
         }}
       />
+
+      {muscleExercise && (
+        <ExerciseMuscleModal
+          open
+          exercise={muscleExercise}
+          onClose={() => setMuscleExercise(null)}
+        />
+      )}
 
       <ExerciseLibraryModal
         open={libraryOpen}
