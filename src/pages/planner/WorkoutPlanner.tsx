@@ -166,6 +166,7 @@ function DayCard({
   const [pickCount, setPickCount] = useState<AutoPickCount>(
     DEFAULT_AUTO_PICK_COUNT,
   )
+  const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set())
   const status = day.session?.status ?? null
   const isCompleted = status === "completed"
   const isSkipped = status === "skipped"
@@ -186,6 +187,15 @@ function DayCard({
     : isCompleted
       ? "Completed focus"
       : "Skipped this week"
+
+  function toggleItemExpanded(itemId: string) {
+    setExpandedItems((prev) => {
+      const next = new Set(prev)
+      if (next.has(itemId)) next.delete(itemId)
+      else next.add(itemId)
+      return next
+    })
+  }
 
   return (
     <div
@@ -348,19 +358,31 @@ function DayCard({
             {items.map((item) => {
               const name = item.exercise?.name ?? "Move no longer in menu"
               const swapping = busy === `${day.date}:swap:${item.id}`
+              const expanded = expandedItems.has(item.id)
               const unitLabel = parseWorkoutReps(item.reps).unitLabel
               return (
                 <li
                   key={item.id}
-                  className="rounded-xl border border-border bg-background px-2.5 py-2"
+                  onClick={(event) => {
+                    if ((event.target as HTMLElement).closest("button, input")) {
+                      return
+                    }
+                    toggleItemExpanded(item.id)
+                  }}
+                  className="cursor-pointer rounded-xl border border-border bg-background px-2.5 py-2"
                 >
                   <div className="flex items-center gap-1.5">
-                    <p
-                      className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground"
-                      title={name}
+                    <button
+                      type="button"
+                      onClick={() => toggleItemExpanded(item.id)}
+                      aria-expanded={expanded}
+                      title={expanded ? "Collapse" : "Show full name"}
+                      className={`min-w-0 flex-1 cursor-pointer text-left text-[13px] font-medium text-foreground transition-colors hover:text-primary ${
+                        expanded ? "break-words" : "truncate"
+                      }`}
                     >
                       {name}
-                    </p>
+                    </button>
                     <div className="flex shrink-0 items-center gap-0.5">
                       <RepsStepper
                         compact
