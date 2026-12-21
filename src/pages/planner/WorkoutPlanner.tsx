@@ -24,6 +24,7 @@ import ExerciseLibraryModal from "../../components/workout/ExerciseLibraryModal"
 import WorkoutAiModal from "../../components/workout/WorkoutAiModal"
 import AutoPickControl from "../../components/workout/AutoPickControl"
 import RepsStepper from "../../components/workout/RepsStepper"
+import MuscleFocusCard from "../../components/workout/MuscleFocusCard"
 import {
   addExercise,
   addSessionExercise,
@@ -533,7 +534,7 @@ export default function WorkoutPlanner({
   const [aiOpen, setAiOpen] = useState(false)
   const [pickerDate, setPickerDate] = useState<ISODate | null>(null)
   const [focusDate, setFocusDate] = useState<ISODate | null>(null)
-  const [mobileDay, setMobileDay] = useState<number | null>(null)
+  const [selectedDate, setSelectedDate] = useState<ISODate | null>(null)
   const autoAiHandledRef = useRef(false)
   const autoAiAuthRef = useRef(false)
   const pendingRepsRef = useRef<Map<string, string>>(new Map())
@@ -541,7 +542,7 @@ export default function WorkoutPlanner({
   const repsChainsRef = useRef<Map<string, Promise<void>>>(new Map())
 
   useEffect(() => {
-    setMobileDay(null)
+    setSelectedDate(null)
   }, [weekStart])
 
   const loadWeek = useCallback(
@@ -1039,8 +1040,11 @@ export default function WorkoutPlanner({
   const todayIndex = week
     ? week.days.findIndex((day) => day.date === today)
     : -1
-  const activeIndex = mobileDay ?? (todayIndex >= 0 ? todayIndex : 0)
-  const activeDay = week?.days[activeIndex] ?? null
+  const selectedDay = selectedDate
+    ? (week?.days.find((day) => day.date === selectedDate) ?? null)
+    : null
+  const activeDay =
+    selectedDay ?? week?.days[todayIndex >= 0 ? todayIndex : 0] ?? null
 
   const pickerDay = pickerDate
     ? (week?.days.find((day) => day.date === pickerDate) ?? null)
@@ -1129,15 +1133,15 @@ export default function WorkoutPlanner({
 
           <div className="lg:hidden">
             <div className="mb-4 flex gap-2 overflow-x-auto px-1 pb-2 -mx-1">
-              {week.days.map((day, index) => {
-                const active = index === activeIndex
+              {week.days.map((day) => {
+                const active = day.date === activeDay?.date
                 const Icon = WORKOUT_FOCUS_ICONS[day.focus_key]
                 const isToday = day.date === today
                 return (
                   <button
                     key={day.date}
                     type="button"
-                    onClick={() => setMobileDay(index)}
+                    onClick={() => setSelectedDate(day.date)}
                     aria-pressed={active}
                     className={`flex shrink-0 flex-col items-start gap-0.5 rounded-xl border px-3.5 py-2 text-left transition-all ${
                       active
@@ -1186,6 +1190,18 @@ export default function WorkoutPlanner({
                 )
               })}
             </div>
+          </div>
+
+          {activeDay && (
+            <MuscleFocusCard
+              day={activeDay}
+              days={week.days}
+              today={today}
+              onSelectDate={setSelectedDate}
+            />
+          )}
+
+          <div className="lg:hidden">
             {activeDay && (
               <DayCard
                 day={activeDay}
